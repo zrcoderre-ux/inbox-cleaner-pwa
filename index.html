@@ -2723,7 +2723,7 @@ const USE_REFRESH_BACKEND = true;
 // Scopes for the auth-code flow need openid+email so the Worker can key the
 // refresh token to an account.
 const CODE_FLOW_SCOPES = 'openid email ' + SCOPES;
-const APP_VERSION = 'v165'; // shown in Settings so the running build is verifiable
+const APP_VERSION = 'v166'; // shown in Settings so the running build is verifiable
 // Hardcode your Google OAuth Web client ID here to skip the manual entry
 // screen. The client ID is a public value (it's exposed in the OAuth redirect
 // anyway), so it's safe to ship in client-side code. Leave as '' to fall back
@@ -9890,7 +9890,8 @@ function toggleReadAloud() {
   if (ttsSession) { stopReadAloud(); return; }
   ttsUnlockAudio();
   ttsBatchCount = 1;   // starting by hand begins a fresh batch
-  startReadAloud(readerEmail);
+  // Started by hand partway down an email, it reads what's on the screen.
+  startReadAloud(readerEmail, { fromView: true });
 }
 
 async function startReadAloud(email, opts = {}) {
@@ -9945,9 +9946,21 @@ async function startReadAloud(email, opts = {}) {
   ttsUpdateUI();
   // The lock screen names this email now, not once its first passage arrives.
   ttsSetMediaSession();
+  // Scrolled into the email before pressing play: begin at the sentence at the
+  // top of the screen. The page stays where it is — the follow never pulls it
+  // back up — and starts moving once the voice reaches the reading line.
+  let first = 0, firstFrac = 0;
+  if (opts.fromView) {
+    const li = ttsLineAtViewTop(ttsSession);
+    const line = li > 0 ? ttsSession.lines[li] : null;
+    if (line) {
+      first = line.chunk;
+      firstFrac = line.at / Math.max(ttsSession.chunks[first].length, 1);
+    }
+  }
   if (ttsScrollRaf) cancelAnimationFrame(ttsScrollRaf);
   ttsScrollRaf = requestAnimationFrame(ttsSyncScroll);
-  await ttsPlayIndex(0);
+  await ttsPlayIndex(first, firstFrac ? { resumeFrac: firstFrac } : {});
 }
 
 async function ttsPlayIndex(i, opts = {}) {
@@ -9969,6 +9982,17 @@ async function ttsPlayIndex(i, opts = {}) {
 
   if (s.mode === 'device') {
     if (!s.playing) ttsUpdateUI();
+    else if (!hold && opts.resumeFrac) {
+      // From partway in: the rest of the passage, from the start of the word,
+      // with the clock set back so the progress estimate begins there too.
+      const text = s.chunks[i];
+      let at = Math.floor(opts.resumeFrac * text.length);
+      while (at > 0 && !/\s/.test(text[at - 1])) at--;
+      const words = text.split(/\s+/).length;
+      const expected = (words / (175 * ttsRate)) * 60000;
+      s.chunkStarted = Date.now() - expected * (at / Math.max(text.length, 1));
+      ttsSpeakOnDevice(text.slice(at));
+    }
     else if (!hold) ttsSpeakOnDevice(s.chunks[i]);
     else hold.then(go => {
       if (go) { s.chunkStarted = Date.now(); ttsSpeakOnDevice(s.chunks[i]); }
@@ -11180,6 +11204,33 @@ function ttsAnchorFor(s, t, key, text) {
   }
   s.anchors[key] = null;
   return null;
+}
+
+// The sentence at the top of the screen, as an index into s.lines, for read-
+// aloud started by hand partway down an email. 0 — the top of the email — while
+// the page is still within a few lines of the top, or can't be read.
+const TTS_FROM_VIEW_MIN = 80;   // px scrolled before the screen, not the email, is the start
+function ttsLineAtViewTop(s) {
+  const t = readerScrollTarget();
+  if (!s || !t || !s.lines || !s.lines.length) return 0;
+  const top = t.scroller.scrollTop;
+  if (top < TTS_FROM_VIEW_MIN) return 0;
+  // In reading order, so a repeated phrase resolves to the right copy; and
+  // these are the same anchors the scroll follow will use. The first sentence
+  // still showing at all is the one to start — from its beginning, even if
+  // only its last line is left at the top.
+  let last = -1;
+  for (let i = 0; i < s.lines.length; i++) {
+    const a = ttsAnchorFor(s, t, 'l' + i, s.lines[i].text);
+    if (!a) continue;
+    if (a.end >= top - 2) return i;
+    last = i;
+  }
+  if (last >= 0) return last;   // scrolled past the last sentence found
+  // Nothing could be found on the page: go by how far down it is.
+  const span = t.scroller.scrollHeight - t.scroller.clientHeight;
+  if (span <= 0) return 0;
+  return ttsLineAtChar(s, (top / span) * s.total);
 }
 
 // Every frame, and the page carried along at a speed rather than dragged
